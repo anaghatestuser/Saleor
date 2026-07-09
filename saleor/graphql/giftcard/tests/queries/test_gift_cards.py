@@ -94,3 +94,117 @@ def test_query_own_gift_cards(
     assert data["edges"][0]["node"]["last4CodeChars"] == gift_card_used.display_code
     assert data["edges"][0]["node"]["code"] == gift_card_used.code
     assert data["totalCount"] == 1
+
+
+ME_GIFT_CARDS = """
+    query { me { giftCards(first: 10) { edges { node { id } } } } }
+"""
+
+
+def test_me_gift_cards_includes_assigned(user_api_client, gift_card, customer_user):
+    # given
+    gift_card.used_by = None
+    gift_card.assigned_to = customer_user
+    gift_card.assigned_to_email = customer_user.email
+    gift_card.save(update_fields=["used_by", "assigned_to", "assigned_to_email"])
+
+    # when
+    response = user_api_client.post_graphql(ME_GIFT_CARDS, {})
+
+    # then
+    edges = get_graphql_content(response)["data"]["me"]["giftCards"]["edges"]
+    ids = {e["node"]["id"] for e in edges}
+    assert graphene.Node.to_global_id("GiftCard", gift_card.pk) in ids
+
+
+ME_ASSIGNED_FIELDS = """
+    query {
+        me {
+            giftCards(first: 10) {
+                edges { node { id assignedTo { email } assignedToEmail } }
+            }
+        }
+    }
+"""
+
+
+def test_me_gift_cards_assigned_fields_visible_to_owner(
+    user_api_client, gift_card, customer_user
+):
+    # given the card is assigned to the requesting customer (the owner)
+    gift_card.used_by = None
+    gift_card.assigned_to = customer_user
+    gift_card.assigned_to_email = customer_user.email
+    gift_card.save(update_fields=["used_by", "assigned_to", "assigned_to_email"])
+    gift_card_id = graphene.Node.to_global_id("GiftCard", gift_card.pk)
+
+    # when the owner queries without MANAGE_USERS / MANAGE_GIFT_CARD permissions
+    response = user_api_client.post_graphql(ME_ASSIGNED_FIELDS, {})
+
+    # then the owner can read both the assigned user and its email
+    edges = get_graphql_content(response)["data"]["me"]["giftCards"]["edges"]
+    node = next(e["node"] for e in edges if e["node"]["id"] == gift_card_id)
+    assert node["assignedTo"]["email"] == customer_user.email
+    assert node["assignedToEmail"] == customer_user.email
+
+
+FILTER_QUERY = """
+    query GiftCards($filter: GiftCardFilterInput!) {
+        giftCards(first: 10, filter: $filter) {
+            edges { node { id } }
+        }
+    }
+"""
+
+
+def test_filter_by_assigned_to(
+    staff_api_client,
+    gift_card,
+    gift_card_created_by_staff,
+    customer_user,
+    permission_manage_gift_card,
+):
+    # given a card assigned to the customer and another card assigned to nobody
+    gift_card.assigned_to = customer_user
+    gift_card.assigned_to_email = customer_user.email
+    gift_card.save(update_fields=["assigned_to", "assigned_to_email"])
+    variables = {
+        "filter": {"assignedTo": [graphene.Node.to_global_id("User", customer_user.pk)]}
+    }
+
+    # when
+    response = staff_api_client.post_graphql(
+        FILTER_QUERY, variables, permissions=[permission_manage_gift_card]
+    )
+
+    # then only the matching card is returned
+    edges = get_graphql_content(response)["data"]["giftCards"]["edges"]
+    ids = {e["node"]["id"] for e in edges}
+    assert ids == {graphene.Node.to_global_id("GiftCard", gift_card.pk)}
+    assert (
+        graphene.Node.to_global_id("GiftCard", gift_card_created_by_staff.pk) not in ids
+    )
+
+
+def test_filter_by_assigned_to_does_not_require_manage_users(
+    staff_api_client, gift_card, customer_user, permission_manage_gift_card
+):
+    # given a requester with MANAGE_GIFT_CARD but not MANAGE_USERS
+    gift_card.assigned_to = customer_user
+    gift_card.assigned_to_email = customer_user.email
+    gift_card.save(update_fields=["assigned_to", "assigned_to_email"])
+    variables = {
+        "filter": {"assignedTo": [graphene.Node.to_global_id("User", customer_user.pk)]}
+    }
+
+    # when
+    response = staff_api_client.post_graphql(
+        FILTER_QUERY, variables, permissions=[permission_manage_gift_card]
+    )
+
+    # then filtering succeeds without MANAGE_USERS (see filter_assigned_to comment)
+    content = get_graphql_content(response, ignore_errors=True)
+    assert "errors" not in content
+    edges = content["data"]["giftCards"]["edges"]
+    ids = {e["node"]["id"] for e in edges}
+    assert graphene.Node.to_global_id("GiftCard", gift_card.pk) in ids
